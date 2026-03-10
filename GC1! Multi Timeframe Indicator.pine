@@ -1,0 +1,1124 @@
+// ══════════════════════════════════════════════════════════════════
+// GC/SI Multi-Timeframe Strategy v1.4
+// Donchian Breakout + EMA Cross + VWAP Scalps + RSI Filter
+// ──────────────────────────────────────────────────────────────────
+// Works on ANY chart timeframe (5m recommended for best execution)
+// Info table visible on all TFs — shows both full + scalp status
+// Two-tier system: FULL (swing) and SCALP (high-frequency intraday)
+// Scalps use tighter ATR stops → more contracts → same $ risk
+// ══════════════════════════════════════════════════════════════════
+//@version=5
+strategy("GC/SI Multi-TF Strategy",
+     overlay        = true,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     initial_capital = 100000,
+     pyramiding     = 2,              // allow full + scalp simultaneously
+     commission_type = strategy.commission.cash_per_contract,
+     commission_value = 9,            // $9/side = $18 round trip
+     slippage       = 1,
+     currency       = currency.USD,
+     calc_on_every_tick = false,
+     max_labels_count = 500,
+     max_lines_count  = 500)
+
+// ─────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────
+// ── Risk ──
+grpRisk          = "💰 Risk Management"
+i_riskPct        = input.float(0.5,    "Risk Per Trade (%)",       step=0.1,  group=grpRisk) / 100
+i_dollarPerPoint = input.float(10.0,   "$ Per Point (MGC=10)",     tooltip="MGC micro = $10/pt, GC full = $100/pt", group=grpRisk)
+i_maxFull        = input.int(5,        "Max Contracts — Full",     minval=1, maxval=50, group=grpRisk)
+i_maxScalp       = input.int(10,       "Max Contracts — Scalp",    minval=1, maxval=50, group=grpRisk)
+i_atrMult        = input.float(2.0,    "ATR Stop Mult (Full)",     step=0.1, group=grpRisk)
+i_scalpAtrMult   = input.float(1.0,    "15m ATR Mult (Scalp)",     step=0.1, tooltip="Applied to 15m ATR (not daily) for tight scalp stops", group=grpRisk)
+i_atrLen         = input.int(14,       "Daily ATR Length",          group=grpRisk)
+i_minStop        = input.float(15.0,   "Min Stop $/oz (Full)",     group=grpRisk)
+i_scalpMinStop   = input.float(3.0,    "Min Stop $/oz (Scalp)",    tooltip="Lower floor for tighter scalp stops", group=grpRisk)
+i_scalpMaxStop   = input.float(10.0, "Max Stop $/oz (Scalp)",    tooltip="Hard cap — SL <= 10pts, TP <= 15pts (1.5:1). Both well under 40 pts.", group=grpRisk)
+i_fullRR         = input.float(2.0,    "Full Tier R:R",            step=0.1, group=grpRisk)
+i_scalpRR        = input.float(1.5,    "Scalp Tier R:R",           step=0.1, group=grpRisk)
+i_trailPct       = input.float(50.0,   "Trail to BE at % of TP",   step=5, group=grpRisk) / 100
+
+// ── Donchian ──
+grpDCH           = "📊 Donchian Channels"
+i_dchDaily       = input.int(20,  "Daily Donchian Period",  group=grpDCH)
+i_dch4H          = input.int(48,  "4H Donchian Period",     group=grpDCH)
+i_dch1H          = input.int(72,  "1H Donchian Period",     group=grpDCH)
+
+// ── EMA Cross ──
+grpEMA           = "📈 EMA Cross"
+i_emaFast        = input.int(9,   "EMA Fast",  group=grpEMA)
+i_emaSlow        = input.int(21,  "EMA Slow",  group=grpEMA)
+
+// ── RSI ──
+grpRSI           = "🔋 RSI Filter"
+i_rsiLen         = input.int(14,  "RSI Period (15m)",    group=grpRSI)
+i_rsiLongLo      = input.int(40,  "RSI Long  Min (Full)",    group=grpRSI)
+i_rsiLongHi      = input.int(80,  "RSI Long  Max (Full)",    group=grpRSI)
+i_rsiShortLo     = input.int(20,  "RSI Short Min (Full)",    group=grpRSI)
+i_rsiShortHi     = input.int(60,  "RSI Short Max (Full)",    group=grpRSI)
+i_rsiScLongLo    = input.int(30,  "RSI Long  Min (Scalp)",   tooltip="Tighter bands reduce scalp frequency", group=grpRSI)
+i_rsiScLongHi    = input.int(80,  "RSI Long  Max (Scalp)",   group=grpRSI)
+i_rsiScShortLo   = input.int(20,  "RSI Short Min (Scalp)",   group=grpRSI)
+i_rsiScShortHi   = input.int(70,  "RSI Short Max (Scalp)",   group=grpRSI)
+
+// ── Alignment ──
+grpAlign         = "🎯 Alignment"
+i_smaStd         = input.int(20,  "SMA Standard Period (Full)",  group=grpAlign)
+i_smaVwap        = input.int(10,  "SMA VWAP-Assisted Period",   group=grpAlign)
+i_smaScalp       = input.int(5,   "SMA Scalp Period (5m only)", tooltip="Ultra-fast SMA for scalp alignment — lower = easier to qualify", group=grpAlign)
+i_vwapBars       = input.int(2,   "VWAP Respect Bars",          group=grpAlign)
+
+// ── Session ──
+grpSess          = "🕐 Session"
+i_useSession     = input.bool(false, "Restrict to Session Window?", group=grpSess)
+i_sessStart      = input.session("1800-0000", "Entry Window (ET)", tooltip="Only applies when restriction is ON", group=grpSess)
+i_maxTrades      = input.int(8,   "Max Trades Per Day",   minval=1, maxval=50, tooltip="Higher default for frequent scalps", group=grpSess)
+
+// ── Visuals ──
+grpVis           = "🎨 Visuals"
+i_showLevels     = input.bool(true,  "Show TP / SL / Entry Lines",  group=grpVis)
+i_showVWAP       = input.bool(true,  "Show VWAP",                   group=grpVis)
+i_showEMA5       = input.bool(false, "Show 5m EMAs",                group=grpVis)
+i_showBG         = input.bool(true,  "Shade Session Window",        group=grpVis)
+i_showLabels     = input.bool(true,  "Show Entry Labels",           group=grpVis)
+
+// ─────────────────────────────────────────────────────────────────
+//  MULTI-TIMEFRAME DATA  (request.security)
+// ─────────────────────────────────────────────────────────────────
+// Daily — ATR + Donchian
+dailyATR    = request.security(syminfo.tickerid, "D",   ta.atr(i_atrLen))
+atr15m      = request.security(syminfo.tickerid, "15",  ta.atr(i_atrLen))
+dailyDchHi  = request.security(syminfo.tickerid, "D",   ta.highest(high, i_dchDaily)[1])
+dailyDchLo  = request.security(syminfo.tickerid, "D",   ta.lowest(low,   i_dchDaily)[1])
+
+// 4H — Donchian + SMA
+h4DchHi     = request.security(syminfo.tickerid, "240", ta.highest(high, i_dch4H)[1])
+h4DchLo     = request.security(syminfo.tickerid, "240", ta.lowest(low,   i_dch4H)[1])
+h4SMA       = request.security(syminfo.tickerid, "240", ta.sma(close, i_smaStd))
+
+// 1H — Donchian + SMA + EMA
+h1DchHi     = request.security(syminfo.tickerid, "60",  ta.highest(high, i_dch1H)[1])
+h1DchLo     = request.security(syminfo.tickerid, "60",  ta.lowest(low,   i_dch1H)[1])
+h1SMA       = request.security(syminfo.tickerid, "60",  ta.sma(close, i_smaStd))
+h1EmaF      = request.security(syminfo.tickerid, "60",  ta.ema(close, i_emaFast))
+h1EmaS      = request.security(syminfo.tickerid, "60",  ta.ema(close, i_emaSlow))
+
+// 15m — SMA(20) + SMA(10) + EMA + RSI
+m15SMA      = request.security(syminfo.tickerid, "15",  ta.sma(close, i_smaStd))
+m15SMA10    = request.security(syminfo.tickerid, "15",  ta.sma(close, i_smaVwap))
+m15EmaF     = request.security(syminfo.tickerid, "15",  ta.ema(close, i_emaFast))
+m15EmaS     = request.security(syminfo.tickerid, "15",  ta.ema(close, i_emaSlow))
+m15RSI      = request.security(syminfo.tickerid, "15",  ta.rsi(close, i_rsiLen))
+
+// 5m — computed on-chart (this IS the 5m chart)
+m5SMA       = ta.sma(close, i_smaStd)
+m5SMA10     = ta.sma(close, i_smaVwap)
+m5SMA5      = ta.sma(close, i_smaScalp)
+m5EmaF      = ta.ema(close, i_emaFast)
+m5EmaS      = ta.ema(close, i_emaSlow)
+
+// 5m EMA cross — scalp-only signal (fastest)
+m5EmaLong   = m5EmaF > m5EmaS
+m5EmaShort  = m5EmaF < m5EmaS
+
+// ─────────────────────────────────────────────────────────────────
+//  VWAP  (session-reset, built-in)
+// ─────────────────────────────────────────────────────────────────
+vwapVal = ta.vwap(hlc3)
+
+// "Broken & respected" — last N bars all closed on the correct side
+vwapBull = true
+vwapBear = true
+for i = 0 to i_vwapBars - 1
+    vwapBull := vwapBull and (close[i] > vwapVal[i])
+    vwapBear := vwapBear and (close[i] < vwapVal[i])
+
+// ─────────────────────────────────────────────────────────────────
+//  SIGNAL DETECTION  (priority: Daily > 4H > 1H DCH > 1H EMA > 15m EMA)
+// ─────────────────────────────────────────────────────────────────
+// Donchian breakouts — price currently above/below channel level
+dDchLong  = close > dailyDchHi
+dDchShort = close < dailyDchLo
+h4DchLong  = close > h4DchHi
+h4DchShort = close < h4DchLo
+h1DchLong  = close > h1DchHi
+h1DchShort = close < h1DchLo
+
+// EMA state (persistent while fast > slow or vice-versa)
+h1EmaLong   = h1EmaF > h1EmaS
+h1EmaShort  = h1EmaF < h1EmaS
+m15EmaLong  = m15EmaF > m15EmaS
+m15EmaShort = m15EmaF < m15EmaS
+
+// Resolve to a single direction + source (highest priority wins)
+sigDir  = 0
+sigSrc  = ""
+
+if dDchLong
+    sigDir  := 1
+    sigSrc  := "DCH-D"
+else if dDchShort
+    sigDir  := -1
+    sigSrc  := "DCH-D"
+else if h4DchLong
+    sigDir  := 1
+    sigSrc  := "DCH-4H"
+else if h4DchShort
+    sigDir  := -1
+    sigSrc  := "DCH-4H"
+else if h1DchLong
+    sigDir  := 1
+    sigSrc  := "DCH-1H"
+else if h1DchShort
+    sigDir  := -1
+    sigSrc  := "DCH-1H"
+else if h1EmaLong
+    sigDir  := 1
+    sigSrc  := "EMA-1H"
+else if h1EmaShort
+    sigDir  := -1
+    sigSrc  := "EMA-1H"
+else if m15EmaLong
+    sigDir  := 1
+    sigSrc  := "EMA-15m"
+else if m15EmaShort
+    sigDir  := -1
+    sigSrc  := "EMA-15m"
+else if m5EmaLong
+    sigDir  := 1
+    sigSrc  := "EMA-5m"
+else if m5EmaShort
+    sigDir  := -1
+    sigSrc  := "EMA-5m"
+
+hasSignal = sigDir != 0
+
+// ─────────────────────────────────────────────────────────────────
+//  ALIGNMENT GATES
+// ─────────────────────────────────────────────────────────────────
+// Full tier — 4H + 1H + 15m all on same side of SMA(20)
+fullLong  = close > h4SMA  and close > h1SMA  and close > m15SMA
+fullShort = close < h4SMA  and close < h1SMA  and close < m15SMA
+
+// Scalp tier — 3 paths, all 5m-only (no 15m gate needed):
+// Path A: 5m > SMA(5) — ultra-fast trend filter
+scalpPathA_L  = close > m5SMA5
+scalpPathA_S  = close < m5SMA5
+
+// Path B: 5m > SMA(10) + VWAP confirmed
+scalpPathB_L  = close > m5SMA10 and vwapBull
+scalpPathB_S  = close < m5SMA10 and vwapBear
+
+// Path C: VWAP alone (broken & respected = enough for scalp)
+scalpPathC_L  = vwapBull
+scalpPathC_S  = vwapBear
+
+scalpLong  = scalpPathA_L or scalpPathB_L or scalpPathC_L
+scalpShort = scalpPathA_S or scalpPathB_S or scalpPathC_S
+
+// ─────────────────────────────────────────────────────────────────
+//  RSI MOMENTUM FILTER  (15m)
+// ─────────────────────────────────────────────────────────────────
+// Full tier RSI
+rsiOkL = m15RSI >= i_rsiLongLo  and m15RSI <= i_rsiLongHi
+rsiOkS = m15RSI >= i_rsiShortLo and m15RSI <= i_rsiShortHi
+// Scalp tier RSI (wider bands = more opportunities)
+rsiScL = m15RSI >= i_rsiScLongLo  and m15RSI <= i_rsiScLongHi
+rsiScS = m15RSI >= i_rsiScShortLo and m15RSI <= i_rsiScShortHi
+
+// ─────────────────────────────────────────────────────────────────
+//  TIER RESOLUTION
+// ─────────────────────────────────────────────────────────────────
+// Full qualifies first; scalp only if full doesn't pass
+isFullL  = sigDir ==  1 and fullLong   and rsiOkL
+isFullS  = sigDir == -1 and fullShort  and rsiOkS
+isScalpL = sigDir ==  1 and scalpLong  and rsiScL     // fires independently — can layer on full
+isScalpS = sigDir == -1 and scalpShort and rsiScS
+
+anyLong  = isFullL or isScalpL
+anyShort = isFullS or isScalpS
+
+// Tag whether a VWAP path qualified (for label)
+vwapAssisted = (isScalpL and (scalpPathB_L or scalpPathC_L)) or
+               (isScalpS and (scalpPathB_S or scalpPathC_S))
+
+// ─────────────────────────────────────────────────────────────────
+//  SESSION FILTER + DAILY TRADE CAP
+// ─────────────────────────────────────────────────────────────────
+inSession = i_useSession ? not na(time(timeframe.period, i_sessStart, "America/New_York")) : true
+
+var int dayTrades = 0
+if ta.change(time("D")) != 0
+    dayTrades := 0
+
+canTrade = inSession and dayTrades < i_maxTrades and hasSignal
+
+// ─────────────────────────────────────────────────────────────────
+//  POSITION SIZING
+// ─────────────────────────────────────────────────────────────────
+equity      = strategy.equity > 0 ? strategy.equity : strategy.initial_capital
+riskDollars = equity * i_riskPct
+
+// Full tier stops (wider — 2× ATR default)
+fullStopDist    = math.max(dailyATR * i_atrMult, i_minStop)
+fullStopPerCon  = fullStopDist * i_dollarPerPoint
+
+// Scalp tier stops (tighter — 1× ATR default → more contracts, fewer points)
+scalpStopDist   = math.max(math.min(atr15m * i_scalpAtrMult, i_scalpMaxStop), i_scalpMinStop)
+scalpStopPerCon = scalpStopDist * i_dollarPerPoint
+
+// Legacy alias for backwards compat in table/labels
+stopDist   = fullStopDist
+stopPerCon = fullStopPerCon
+
+sizeFullContracts() =>
+    raw = math.floor(riskDollars / fullStopPerCon)
+    math.max(1, math.min(raw, i_maxFull))
+
+sizeScalpContracts() =>
+    raw = math.floor(riskDollars / scalpStopPerCon)
+    math.max(1, math.min(raw, i_maxScalp))
+
+// ─────────────────────────────────────────────────────────────────
+//  TRADE STATE — separate for FULL and SCALP tiers
+// ─────────────────────────────────────────────────────────────────
+// Full tier state
+var float fEntryPx  = na
+var float fSlPx     = na
+var float fTpPx     = na
+var bool  fTrailed  = false
+var bool  fActive   = false
+var int   fDir      = 0       // 1 = long, -1 = short
+var string fSrc     = ""
+var int   fQty      = 0
+
+// Scalp tier state
+var float sEntryPx  = na
+var float sSlPx     = na
+var float sTpPx     = na
+var bool  sTrailed  = false
+var bool  sActive   = false
+var int   sDir      = 0
+var string sSrc     = ""
+var int   sQty      = 0
+
+// ─────────────────────────────────────────────────────────────────
+//  VISUAL OBJECTS — persistent lines/labels/fills per tier
+// ─────────────────────────────────────────────────────────────────
+// Full tier lines
+var line  fLine_entry = na
+var line  fLine_sl    = na
+var line  fLine_tp    = na
+var label fLbl_sl     = na
+var label fLbl_tp     = na
+var label fLbl_entry  = na
+var linefill fFill_tp = na
+var linefill fFill_sl = na
+
+// Scalp tier lines
+var line  sLine_entry = na
+var line  sLine_sl    = na
+var line  sLine_tp    = na
+var label sLbl_sl     = na
+var label sLbl_tp     = na
+var label sLbl_entry  = na
+var linefill sFill_tp = na
+var linefill sFill_sl = na
+
+// Helper to clean up a tier's visuals (lines/labels only — fills handled at call site)
+cleanFullLines() =>
+    clrFade    = color.new(color.gray, 50)
+    clrFadeTxt = color.new(color.gray, 30)
+    if not na(fLine_entry)
+        line.set_color(fLine_entry, clrFade)
+        line.set_style(fLine_entry, line.style_dotted)
+        line.set_width(fLine_entry, 1)
+    if not na(fLine_sl)
+        line.set_color(fLine_sl, clrFade)
+        line.set_style(fLine_sl, line.style_dotted)
+        line.set_width(fLine_sl, 1)
+    if not na(fLine_tp)
+        line.set_color(fLine_tp, clrFade)
+        line.set_style(fLine_tp, line.style_dotted)
+        line.set_width(fLine_tp, 1)
+    if not na(fLbl_sl)
+        label.set_textcolor(fLbl_sl,  clrFadeTxt)
+        label.set_color(fLbl_sl,      color.new(color.gray, 85))
+    if not na(fLbl_tp)
+        label.set_textcolor(fLbl_tp,  clrFadeTxt)
+        label.set_color(fLbl_tp,      color.new(color.gray, 85))
+    if not na(fLbl_entry)
+        label.set_textcolor(fLbl_entry, clrFadeTxt)
+        label.set_color(fLbl_entry,     color.new(color.gray, 85))
+    true
+
+cleanScalpLines() =>
+    clrFade    = color.new(color.gray, 50)
+    clrFadeTxt = color.new(color.gray, 30)
+    if not na(sLine_entry)
+        line.set_color(sLine_entry, clrFade)
+        line.set_style(sLine_entry, line.style_dotted)
+        line.set_width(sLine_entry, 1)
+    if not na(sLine_sl)
+        line.set_color(sLine_sl, clrFade)
+        line.set_style(sLine_sl, line.style_dotted)
+        line.set_width(sLine_sl, 1)
+    if not na(sLine_tp)
+        line.set_color(sLine_tp, clrFade)
+        line.set_style(sLine_tp, line.style_dotted)
+        line.set_width(sLine_tp, 1)
+    if not na(sLbl_sl)
+        label.set_textcolor(sLbl_sl,  clrFadeTxt)
+        label.set_color(sLbl_sl,      color.new(color.gray, 85))
+    if not na(sLbl_tp)
+        label.set_textcolor(sLbl_tp,  clrFadeTxt)
+        label.set_color(sLbl_tp,      color.new(color.gray, 85))
+    if not na(sLbl_entry)
+        label.set_textcolor(sLbl_entry, clrFadeTxt)
+        label.set_color(sLbl_entry,     color.new(color.gray, 85))
+    true
+
+// ─────────────────────────────────────────────────────────────────
+//  DETECT CLOSED POSITIONS  (check if exits filled)
+// ─────────────────────────────────────────────────────────────────
+// When net position drops, figure out which tier closed
+posNow  = strategy.position_size
+posChg  = posNow - nz(posNow[1])
+
+// If full was active and position dropped by full qty (or went flat), mark closed
+if fActive and posNow == 0
+    cleanFullLines()
+    if not na(fFill_tp)
+        linefill.delete(fFill_tp)
+        fFill_tp := na
+    if not na(fFill_sl)
+        linefill.delete(fFill_sl)
+        fFill_sl := na
+    fActive  := false
+    fDir     := 0
+    fEntryPx := na
+    fSlPx    := na
+    fTpPx    := na
+
+if sActive and posNow == 0
+    cleanScalpLines()
+    if not na(sFill_tp)
+        linefill.delete(sFill_tp)
+        sFill_tp := na
+    if not na(sFill_sl)
+        linefill.delete(sFill_sl)
+        sFill_sl := na
+    sActive  := false
+    sDir     := 0
+    sEntryPx := na
+    sSlPx    := na
+    sTpPx    := na
+
+// If only scalp portion exited (position shrunk but not to zero and full still active)
+if fActive and sActive and math.abs(posNow) <= fQty and math.abs(posNow) > 0
+    cleanScalpLines()
+    if not na(sFill_tp)
+        linefill.delete(sFill_tp)
+        sFill_tp := na
+    if not na(sFill_sl)
+        linefill.delete(sFill_sl)
+        sFill_sl := na
+    sActive  := false
+    sDir     := 0
+    sEntryPx := na
+    sSlPx    := na
+    sTpPx    := na
+
+// ─────────────────────────────────────────────────────────────────
+//  ENTRY LOGIC — Full and Scalp can run simultaneously
+// ─────────────────────────────────────────────────────────────────
+// Full entry: only when no full position active
+goFullL  = canTrade and not fActive and isFullL
+goFullS  = canTrade and not fActive and isFullS
+
+// Scalp entry: when no scalp active AND either (a) flat, or (b) full is active in same direction
+scalpDirOk = not fActive or (fActive and fDir == sigDir)
+goScalpL = canTrade and not sActive and isScalpL and scalpDirOk and sigDir == 1
+goScalpS = canTrade and not sActive and isScalpS and scalpDirOk and sigDir == -1
+
+// ── FULL LONG ──
+if goFullL
+    qty = sizeFullContracts()
+    sl  = close - fullStopDist
+    tp  = close + fullStopDist * i_fullRR
+
+    fEntryPx := close
+    fSlPx    := sl
+    fTpPx    := tp
+    fTrailed := false
+    fActive  := true
+    fDir     := 1
+    fSrc     := sigSrc
+    fQty     := qty
+    dayTrades += 1
+
+    strategy.entry("Full-Long", strategy.long, qty=qty)
+    strategy.exit("Full-L-Exit", "Full-Long", stop=sl, limit=tp)
+
+    alertMsg = "FULL LONG | " + sigSrc +
+               " | Qty: " + str.tostring(qty) +
+               " | Entry: " + str.tostring(close, "#.##") +
+               " | SL: " + str.tostring(sl, "#.##") +
+               " | TP: " + str.tostring(tp, "#.##") +
+               " | Risk: $" + str.tostring(qty * fullStopPerCon, "#.##")
+    alert(alertMsg, alert.freq_once_per_bar_close)
+
+    if i_showLabels
+        lbl = "FULL LONG\n" + sigSrc +
+              "\nQty: " + str.tostring(qty) +
+              "\nSL: " + str.tostring(sl, "#.##") +
+              "\nTP: " + str.tostring(tp, "#.##")
+        label.new(bar_index, low - fullStopDist * 0.3, lbl,
+             color=color.green, textcolor=color.white,
+             style=label.style_label_up, size=size.small)
+
+    // Draw persistent trade zone lines
+    if i_showLevels
+        cleanFullLines()
+        if not na(fFill_tp)
+            linefill.delete(fFill_tp)
+            fFill_tp := na
+        if not na(fFill_sl)
+            linefill.delete(fFill_sl)
+            fFill_sl := na
+        fLine_entry := line.new(bar_index, close, bar_index + 20, close,
+             color=color.white, width=2, style=line.style_solid)
+        fLine_tp    := line.new(bar_index, tp, bar_index + 20, tp,
+             color=color.lime, width=2, style=line.style_dashed)
+        fLine_sl    := line.new(bar_index, sl, bar_index + 20, sl,
+             color=color.red, width=2, style=line.style_dashed)
+        fLbl_entry  := label.new(bar_index + 20, close,
+             "Entry " + str.tostring(close, "#.##"),
+             color=color.new(color.white, 80), textcolor=color.white,
+             style=label.style_label_left, size=size.tiny)
+        fLbl_tp     := label.new(bar_index + 20, tp,
+             "TP " + str.tostring(tp, "#.##") + " (+" + str.tostring(fullStopDist * i_fullRR, "#.#") + ")",
+             color=color.new(color.lime, 80), textcolor=color.lime,
+             style=label.style_label_left, size=size.tiny)
+        fLbl_sl     := label.new(bar_index + 20, sl,
+             "SL " + str.tostring(sl, "#.##") + " (-" + str.tostring(fullStopDist, "#.#") + ")",
+             color=color.new(color.red, 80), textcolor=color.red,
+             style=label.style_label_left, size=size.tiny)
+        fFill_tp    := linefill.new(fLine_entry, fLine_tp, color.new(color.lime, 90))
+        fFill_sl    := linefill.new(fLine_entry, fLine_sl, color.new(color.red, 90))
+
+// ── FULL SHORT ──
+if goFullS
+    qty = sizeFullContracts()
+    sl  = close + fullStopDist
+    tp  = close - fullStopDist * i_fullRR
+
+    fEntryPx := close
+    fSlPx    := sl
+    fTpPx    := tp
+    fTrailed := false
+    fActive  := true
+    fDir     := -1
+    fSrc     := sigSrc
+    fQty     := qty
+    dayTrades += 1
+
+    strategy.entry("Full-Short", strategy.short, qty=qty)
+    strategy.exit("Full-S-Exit", "Full-Short", stop=sl, limit=tp)
+
+    alertMsg = "FULL SHORT | " + sigSrc +
+               " | Qty: " + str.tostring(qty) +
+               " | Entry: " + str.tostring(close, "#.##") +
+               " | SL: " + str.tostring(sl, "#.##") +
+               " | TP: " + str.tostring(tp, "#.##") +
+               " | Risk: $" + str.tostring(qty * fullStopPerCon, "#.##")
+    alert(alertMsg, alert.freq_once_per_bar_close)
+
+    if i_showLabels
+        lbl = "FULL SHORT\n" + sigSrc +
+              "\nQty: " + str.tostring(qty) +
+              "\nSL: " + str.tostring(sl, "#.##") +
+              "\nTP: " + str.tostring(tp, "#.##")
+        label.new(bar_index, high + fullStopDist * 0.3, lbl,
+             color=color.red, textcolor=color.white,
+             style=label.style_label_down, size=size.small)
+
+    if i_showLevels
+        cleanFullLines()
+        if not na(fFill_tp)
+            linefill.delete(fFill_tp)
+            fFill_tp := na
+        if not na(fFill_sl)
+            linefill.delete(fFill_sl)
+            fFill_sl := na
+        fLine_entry := line.new(bar_index, close, bar_index + 20, close,
+             color=color.white, width=2, style=line.style_solid)
+        fLine_tp    := line.new(bar_index, tp, bar_index + 20, tp,
+             color=color.lime, width=2, style=line.style_dashed)
+        fLine_sl    := line.new(bar_index, sl, bar_index + 20, sl,
+             color=color.red, width=2, style=line.style_dashed)
+        fLbl_entry  := label.new(bar_index + 20, close,
+             "Entry " + str.tostring(close, "#.##"),
+             color=color.new(color.white, 80), textcolor=color.white,
+             style=label.style_label_left, size=size.tiny)
+        fLbl_tp     := label.new(bar_index + 20, tp,
+             "TP " + str.tostring(tp, "#.##") + " (+" + str.tostring(fullStopDist * i_fullRR, "#.#") + ")",
+             color=color.new(color.lime, 80), textcolor=color.lime,
+             style=label.style_label_left, size=size.tiny)
+        fLbl_sl     := label.new(bar_index + 20, sl,
+             "SL " + str.tostring(sl, "#.##") + " (-" + str.tostring(fullStopDist, "#.#") + ")",
+             color=color.new(color.red, 80), textcolor=color.red,
+             style=label.style_label_left, size=size.tiny)
+        fFill_tp    := linefill.new(fLine_entry, fLine_tp, color.new(color.lime, 90))
+        fFill_sl    := linefill.new(fLine_entry, fLine_sl, color.new(color.red, 90))
+
+// ── SCALP LONG ──
+if goScalpL
+    qty = sizeScalpContracts()
+    sl  = close - scalpStopDist
+    tp  = close + scalpStopDist * i_scalpRR
+
+    sEntryPx := close
+    sSlPx    := sl
+    sTpPx    := tp
+    sTrailed := false
+    sActive  := true
+    sDir     := 1
+    sSrc     := sigSrc
+    sQty     := qty
+    dayTrades += 1
+
+    strategy.entry("Scalp-Long", strategy.long, qty=qty)
+    strategy.exit("Scalp-L-Exit", "Scalp-Long", stop=sl, limit=tp)
+
+    vwTag = vwapAssisted ? " +VWAP" : ""
+    alertMsg = "SCALP LONG | " + sigSrc + vwTag +
+               " | Qty: " + str.tostring(qty) +
+               " | Entry: " + str.tostring(close, "#.##") +
+               " | SL: " + str.tostring(sl, "#.##") +
+               " | TP: " + str.tostring(tp, "#.##") +
+               " | Risk: $" + str.tostring(qty * scalpStopPerCon, "#.##")
+    alert(alertMsg, alert.freq_once_per_bar_close)
+
+    if i_showLabels
+        lbl = "⚡ SCALP LONG\n" + sigSrc + vwTag +
+              "\nQty: " + str.tostring(qty) +
+              "\nEntry: " + str.tostring(close, "#.##") +
+              "\nSL: " + str.tostring(sl, "#.##") + " (-$" + str.tostring(scalpStopDist, "#.#") + ")" +
+              "\nTP: " + str.tostring(tp, "#.##") + " (+$" + str.tostring(scalpStopDist * i_scalpRR, "#.#") + ")" +
+              "\nRisk: $" + str.tostring(qty * scalpStopPerCon, "#")
+        label.new(bar_index, low - scalpStopDist * 0.3, lbl,
+             color=color.teal, textcolor=color.white,
+             style=label.style_label_up, size=size.small)
+
+    // Draw scalp trade zone — aqua TP, orange SL, bright fills
+    if i_showLevels
+        cleanScalpLines()
+        if not na(sFill_tp)
+            linefill.delete(sFill_tp)
+            sFill_tp := na
+        if not na(sFill_sl)
+            linefill.delete(sFill_sl)
+            sFill_sl := na
+        sLine_entry := line.new(bar_index, close, bar_index + 15, close,
+             color=color.silver, width=2, style=line.style_solid)
+        sLine_tp    := line.new(bar_index, tp, bar_index + 15, tp,
+             color=color.aqua, width=3, style=line.style_dashed)
+        sLine_sl    := line.new(bar_index, sl, bar_index + 15, sl,
+             color=color.orange, width=3, style=line.style_dashed)
+        sLbl_entry  := label.new(bar_index + 15, close,
+             "⚡ " + str.tostring(close, "#.##"),
+             color=color.new(color.silver, 70), textcolor=color.white,
+             style=label.style_label_left, size=size.tiny)
+        sLbl_tp     := label.new(bar_index + 15, tp,
+             "🎯 TP " + str.tostring(tp, "#.##") + " (+$" + str.tostring(scalpStopDist * i_scalpRR, "#.#") + "/oz)",
+             color=color.new(color.aqua, 70), textcolor=color.aqua,
+             style=label.style_label_left, size=size.small)
+        sLbl_sl     := label.new(bar_index + 15, sl,
+             "🛑 SL " + str.tostring(sl, "#.##") + " (-$" + str.tostring(scalpStopDist, "#.#") + "/oz)",
+             color=color.new(color.orange, 70), textcolor=color.orange,
+             style=label.style_label_left, size=size.small)
+        sFill_tp    := linefill.new(sLine_entry, sLine_tp, color.new(color.aqua, 85))
+        sFill_sl    := linefill.new(sLine_entry, sLine_sl, color.new(color.orange, 85))
+
+// ── SCALP SHORT ──
+if goScalpS
+    qty = sizeScalpContracts()
+    sl  = close + scalpStopDist
+    tp  = close - scalpStopDist * i_scalpRR
+
+    sEntryPx := close
+    sSlPx    := sl
+    sTpPx    := tp
+    sTrailed := false
+    sActive  := true
+    sDir     := -1
+    sSrc     := sigSrc
+    sQty     := qty
+    dayTrades += 1
+
+    strategy.entry("Scalp-Short", strategy.short, qty=qty)
+    strategy.exit("Scalp-S-Exit", "Scalp-Short", stop=sl, limit=tp)
+
+    vwTag = vwapAssisted ? " +VWAP" : ""
+    alertMsg = "SCALP SHORT | " + sigSrc + vwTag +
+               " | Qty: " + str.tostring(qty) +
+               " | Entry: " + str.tostring(close, "#.##") +
+               " | SL: " + str.tostring(sl, "#.##") +
+               " | TP: " + str.tostring(tp, "#.##") +
+               " | Risk: $" + str.tostring(qty * scalpStopPerCon, "#.##")
+    alert(alertMsg, alert.freq_once_per_bar_close)
+
+    if i_showLabels
+        lbl = "⚡ SCALP SHORT\n" + sigSrc + vwTag +
+              "\nQty: " + str.tostring(qty) +
+              "\nEntry: " + str.tostring(close, "#.##") +
+              "\nSL: " + str.tostring(sl, "#.##") + " (-$" + str.tostring(scalpStopDist, "#.#") + ")" +
+              "\nTP: " + str.tostring(tp, "#.##") + " (+$" + str.tostring(scalpStopDist * i_scalpRR, "#.#") + ")" +
+              "\nRisk: $" + str.tostring(qty * scalpStopPerCon, "#")
+        label.new(bar_index, high + scalpStopDist * 0.3, lbl,
+             color=color.orange, textcolor=color.white,
+             style=label.style_label_down, size=size.small)
+
+    if i_showLevels
+        cleanScalpLines()
+        if not na(sFill_tp)
+            linefill.delete(sFill_tp)
+            sFill_tp := na
+        if not na(sFill_sl)
+            linefill.delete(sFill_sl)
+            sFill_sl := na
+        sLine_entry := line.new(bar_index, close, bar_index + 15, close,
+             color=color.silver, width=2, style=line.style_solid)
+        sLine_tp    := line.new(bar_index, tp, bar_index + 15, tp,
+             color=color.aqua, width=3, style=line.style_dashed)
+        sLine_sl    := line.new(bar_index, sl, bar_index + 15, sl,
+             color=color.orange, width=3, style=line.style_dashed)
+        sLbl_entry  := label.new(bar_index + 15, close,
+             "⚡ " + str.tostring(close, "#.##"),
+             color=color.new(color.silver, 70), textcolor=color.white,
+             style=label.style_label_left, size=size.tiny)
+        sLbl_tp     := label.new(bar_index + 15, tp,
+             "🎯 TP " + str.tostring(tp, "#.##") + " (+$" + str.tostring(scalpStopDist * i_scalpRR, "#.#") + "/oz)",
+             color=color.new(color.aqua, 70), textcolor=color.aqua,
+             style=label.style_label_left, size=size.small)
+        sLbl_sl     := label.new(bar_index + 15, sl,
+             "🛑 SL " + str.tostring(sl, "#.##") + " (-$" + str.tostring(scalpStopDist, "#.#") + "/oz)",
+             color=color.new(color.orange, 70), textcolor=color.orange,
+             style=label.style_label_left, size=size.small)
+        sFill_tp    := linefill.new(sLine_entry, sLine_tp, color.new(color.aqua, 85))
+        sFill_sl    := linefill.new(sLine_entry, sLine_sl, color.new(color.orange, 85))
+
+// ─────────────────────────────────────────────────────────────────
+//  TRAILING STOP → BREAKEVEN  (independent per tier)
+// ─────────────────────────────────────────────────────────────────
+// Full long trail
+if fActive and fDir == 1 and not fTrailed and not na(fEntryPx) and not na(fTpPx)
+    halfTP = fEntryPx + (fTpPx - fEntryPx) * i_trailPct
+    if high >= halfTP
+        fTrailed := true
+        strategy.exit("Full-L-Exit", "Full-Long", stop=fEntryPx, limit=fTpPx)
+        alert("🔒 FULL LONG trail → BE @ " + str.tostring(fEntryPx, "#.##"), alert.freq_once_per_bar_close)
+
+// Full short trail
+if fActive and fDir == -1 and not fTrailed and not na(fEntryPx) and not na(fTpPx)
+    halfTP = fEntryPx - (fEntryPx - fTpPx) * i_trailPct
+    if low <= halfTP
+        fTrailed := true
+        strategy.exit("Full-S-Exit", "Full-Short", stop=fEntryPx, limit=fTpPx)
+        alert("🔒 FULL SHORT trail → BE @ " + str.tostring(fEntryPx, "#.##"), alert.freq_once_per_bar_close)
+
+// Scalp long trail
+if sActive and sDir == 1 and not sTrailed and not na(sEntryPx) and not na(sTpPx)
+    halfTP = sEntryPx + (sTpPx - sEntryPx) * i_trailPct
+    if high >= halfTP
+        sTrailed := true
+        strategy.exit("Scalp-L-Exit", "Scalp-Long", stop=sEntryPx, limit=sTpPx)
+        alert("🔒 SCALP LONG trail → BE @ " + str.tostring(sEntryPx, "#.##"), alert.freq_once_per_bar_close)
+
+// Scalp short trail
+if sActive and sDir == -1 and not sTrailed and not na(sEntryPx) and not na(sTpPx)
+    halfTP = sEntryPx - (sEntryPx - sTpPx) * i_trailPct
+    if low <= halfTP
+        sTrailed := true
+        strategy.exit("Scalp-S-Exit", "Scalp-Short", stop=sEntryPx, limit=sTpPx)
+        alert("🔒 SCALP SHORT trail → BE @ " + str.tostring(sEntryPx, "#.##"), alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────
+//  EOD EXIT — SCALP ONLY (midnight ET) — full positions ride
+// ─────────────────────────────────────────────────────────────────
+atMidnight = not na(time(timeframe.period, "0000-0001", "America/New_York"))
+if atMidnight and sActive
+    if sDir == 1
+        strategy.close("Scalp-Long", comment="SCALP EOD EXIT")
+    else
+        strategy.close("Scalp-Short", comment="SCALP EOD EXIT")
+    alert("⏰ SCALP forced EOD exit @ " + str.tostring(close, "#.##"), alert.freq_once_per_bar_close)
+    sActive  := false
+    sDir     := 0
+    sEntryPx := na
+    sSlPx    := na
+    sTpPx    := na
+
+// ─────────────────────────────────────────────────────────────────
+//  EXTEND LINES — keep trade zone visible as price moves forward
+// ─────────────────────────────────────────────────────────────────
+// Full tier — extend lines + move labels to right edge
+if fActive and not na(fLine_entry)
+    line.set_x2(fLine_entry, bar_index + 10)
+    line.set_x2(fLine_tp,    bar_index + 10)
+    line.set_x2(fLine_sl,    bar_index + 10)
+    if not na(fLbl_entry)
+        label.set_x(fLbl_entry, bar_index + 10)
+    if not na(fLbl_tp)
+        label.set_x(fLbl_tp, bar_index + 10)
+    if not na(fLbl_sl)
+        label.set_x(fLbl_sl, bar_index + 10)
+
+// Scalp tier — same thing
+if sActive and not na(sLine_entry)
+    line.set_x2(sLine_entry, bar_index + 8)
+    line.set_x2(sLine_tp,    bar_index + 8)
+    line.set_x2(sLine_sl,    bar_index + 8)
+    if not na(sLbl_entry)
+        label.set_x(sLbl_entry, bar_index + 8)
+    if not na(sLbl_tp)
+        label.set_x(sLbl_tp, bar_index + 8)
+    if not na(sLbl_sl)
+        label.set_x(sLbl_sl, bar_index + 8)
+
+// Clean up visuals for scalp EOD exit
+if atMidnight and not sActive
+    cleanScalpLines()
+    if not na(sFill_tp)
+        linefill.delete(sFill_tp)
+        sFill_tp := na
+    if not na(sFill_sl)
+        linefill.delete(sFill_sl)
+        sFill_sl := na
+// ─────────────────────────────────────────────────────────────────
+//  PLOTS
+// ─────────────────────────────────────────────────────────────────
+// VWAP
+plot(i_showVWAP ? vwapVal : na, "VWAP", color.new(color.purple, 20), linewidth=2)
+
+// 5m EMAs (optional)
+plot(i_showEMA5 ? m5EmaF : na, "5m EMA Fast", color.new(color.aqua, 40))
+plot(i_showEMA5 ? m5EmaS : na, "5m EMA Slow", color.new(color.yellow, 40))
+
+// TP / SL / Entry lines — Full tier (solid)
+plot(i_showLevels and fActive ? fTpPx    : na, "Full TP",    color.new(color.lime, 0),   style=plot.style_linebr, linewidth=2)
+plot(i_showLevels and fActive ? fSlPx    : na, "Full SL",    color.new(color.red, 0),    style=plot.style_linebr, linewidth=2)
+plot(i_showLevels and fActive ? fEntryPx : na, "Full Entry", color.new(color.white, 30), style=plot.style_linebr, linewidth=1)
+
+// TP / SL / Entry lines — Scalp tier (dashed via circles)
+plot(i_showLevels and sActive ? sTpPx    : na, "Scalp TP",    color.new(color.aqua, 0),    style=plot.style_circles, linewidth=1)
+plot(i_showLevels and sActive ? sSlPx    : na, "Scalp SL",    color.new(color.orange, 0),  style=plot.style_circles, linewidth=1)
+plot(i_showLevels and sActive ? sEntryPx : na, "Scalp Entry", color.new(color.silver, 30), style=plot.style_circles, linewidth=1)
+
+// Session background shading
+bgcolor(i_showBG and inSession ? color.new(color.blue, 93) : na, title="Session Window")
+
+// ─────────────────────────────────────────────────────────────────
+//  🧠 STRATEGY THINKING PANEL  (top-right)
+//  Shows exactly what the strategy is evaluating right now
+// ─────────────────────────────────────────────────────────────────
+var table infoTbl = table.new(position.top_right, 2, 31,
+     bgcolor=color.new(color.black, 75), border_width=1)
+
+// Build "verdict" string — what the strategy would do right now
+verdictStr = ""
+verdictCol = color.gray
+if dayTrades >= i_maxTrades
+    verdictStr := "🚫 MAX TRADES HIT (" + str.tostring(dayTrades) + "/" + str.tostring(i_maxTrades) + ")"
+    verdictCol := color.red
+else if not inSession
+    verdictStr := "🔒 OUTSIDE SESSION WINDOW"
+    verdictCol := color.red
+else if not hasSignal
+    verdictStr := "⏳ SCANNING — no signal"
+    verdictCol := color.gray
+else if goFullL
+    verdictStr := "🟢 ENTERING FULL LONG ×" + str.tostring(sizeFullContracts())
+    verdictCol := color.lime
+else if goFullS
+    verdictStr := "🔴 ENTERING FULL SHORT ×" + str.tostring(sizeFullContracts())
+    verdictCol := color.red
+else if goScalpL
+    verdictStr := "⚡ ENTERING SCALP LONG ×" + str.tostring(sizeScalpContracts())
+    verdictCol := color.aqua
+else if goScalpS
+    verdictStr := "⚡ ENTERING SCALP SHORT ×" + str.tostring(sizeScalpContracts())
+    verdictCol := color.orange
+else if isFullL or isFullS
+    verdictStr := "🟡 FULL qualified but already in position"
+    verdictCol := color.yellow
+else if isScalpL or isScalpS
+    verdictStr := "🟡 SCALP qualified but blocked (dir conflict?)"
+    verdictCol := color.yellow
+else if hasSignal and sigDir == 1
+    // Has signal but neither tier qualified — figure out why
+    blockReason = ""
+    if not fullLong and not scalpLong
+        blockReason := "alignment gates failed"
+    else if fullLong and not rsiOkL and not rsiScL
+        blockReason := "RSI blocked (" + str.tostring(m15RSI, "#.#") + ")"
+    else if not rsiOkL and not rsiScL
+        blockReason := "RSI blocked (" + str.tostring(m15RSI, "#.#") + ")"
+    else
+        blockReason := "position conflict"
+    verdictStr := "🔸 LONG signal but " + blockReason
+    verdictCol := color.yellow
+else if hasSignal and sigDir == -1
+    blockReason = ""
+    if not fullShort and not scalpShort
+        blockReason := "alignment gates failed"
+    else if not rsiOkS and not rsiScS
+        blockReason := "RSI blocked (" + str.tostring(m15RSI, "#.#") + ")"
+    else
+        blockReason := "position conflict"
+    verdictStr := "🔸 SHORT signal but " + blockReason
+    verdictCol := color.yellow
+
+// Tick/cross helpers
+ck  = "✅ "
+xx  = "❌ "
+
+if barstate.isconfirmed or barstate.islast
+    r = 0   // row counter
+    hdrBg = color.new(color.gray, 85)
+
+    // ── HEADER ──
+    table.cell(infoTbl, 0, r, "🧠 THINKING", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    table.cell(infoTbl, 1, r, timeframe.period + " chart", text_color=color.gray, text_size=size.small, bgcolor=hdrBg)
+    r += 1
+
+    // ── VERDICT (what it would do right now) ──
+    table.cell(infoTbl, 0, r, "VERDICT", text_color=verdictCol, text_size=size.small)
+    table.cell(infoTbl, 1, r, verdictStr, text_color=verdictCol, text_size=size.small)
+    r += 1
+
+    // ── SIGNAL ──
+    table.cell(infoTbl, 0, r, "SIGNAL", text_color=color.gray, text_size=size.small, bgcolor=hdrBg)
+    table.cell(infoTbl, 1, r, "", bgcolor=hdrBg)
+    r += 1
+
+    sigIcon = sigDir > 0 ? "🟢 LONG " : sigDir < 0 ? "🔴 SHORT " : "⚪ NONE"
+    table.cell(infoTbl, 0, r, "Direction", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, sigIcon + (sigSrc != "" ? sigSrc : ""),
+         text_color = sigDir > 0 ? color.lime : sigDir < 0 ? color.red : color.gray, text_size=size.small)
+    r += 1
+
+    // Show all signal sources and their state
+    table.cell(infoTbl, 0, r, "DCH Sources", text_color=color.gray, text_size=size.small)
+    dStr = (dDchLong ? "D⬆ " : dDchShort ? "D⬇ " : "D— ") +
+           (h4DchLong ? "4H⬆ " : h4DchShort ? "4H⬇ " : "4H— ") +
+           (h1DchLong ? "1H⬆" : h1DchShort ? "1H⬇" : "1H—")
+    table.cell(infoTbl, 1, r, dStr, text_color=color.white, text_size=size.small)
+    r += 1
+
+    table.cell(infoTbl, 0, r, "EMA Sources", text_color=color.gray, text_size=size.small)
+    eStr = (h1EmaLong ? "1H⬆ " : h1EmaShort ? "1H⬇ " : "1H— ") +
+           (m15EmaLong ? "15m⬆ " : m15EmaShort ? "15m⬇ " : "15m— ") +
+           (m5EmaLong ? "5m⬆" : m5EmaShort ? "5m⬇" : "5m—")
+    table.cell(infoTbl, 1, r, eStr, text_color=color.white, text_size=size.small)
+    r += 1
+
+    // ── FULL TIER GATES ──
+    table.cell(infoTbl, 0, r, "FULL TIER", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    fullPass = isFullL or isFullS
+    table.cell(infoTbl, 1, r, fullPass ? "✅ QUALIFIES" : "❌ BLOCKED",
+         text_color = fullPass ? color.lime : color.red, text_size=size.small, bgcolor=hdrBg)
+    r += 1
+
+    // 4H alignment
+    h4ok = sigDir == 1 ? close > h4SMA : sigDir == -1 ? close < h4SMA : false
+    table.cell(infoTbl, 0, r, "  4H > SMA20", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (h4ok ? ck : xx) + str.tostring(close, "#.#") + " vs " + str.tostring(h4SMA, "#.#"),
+         text_color = h4ok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // 1H alignment
+    h1ok = sigDir == 1 ? close > h1SMA : sigDir == -1 ? close < h1SMA : false
+    table.cell(infoTbl, 0, r, "  1H > SMA20", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (h1ok ? ck : xx) + str.tostring(close, "#.#") + " vs " + str.tostring(h1SMA, "#.#"),
+         text_color = h1ok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // 15m alignment
+    m15ok = sigDir == 1 ? close > m15SMA : sigDir == -1 ? close < m15SMA : false
+    table.cell(infoTbl, 0, r, "  15m > SMA20", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (m15ok ? ck : xx) + str.tostring(close, "#.#") + " vs " + str.tostring(m15SMA, "#.#"),
+         text_color = m15ok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // Full RSI
+    fRsiOk = rsiOkL or rsiOkS
+    table.cell(infoTbl, 0, r, "  RSI (Full)", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (fRsiOk ? ck : xx) + str.tostring(m15RSI, "#.#") +
+         " (" + str.tostring(sigDir == 1 ? i_rsiLongLo : i_rsiShortLo) + "-" +
+         str.tostring(sigDir == 1 ? i_rsiLongHi : i_rsiShortHi) + ")",
+         text_color = fRsiOk ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // ── SCALP TIER GATES ──
+    table.cell(infoTbl, 0, r, "SCALP TIER", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    scalpPass = isScalpL or isScalpS
+    table.cell(infoTbl, 1, r, scalpPass ? "⚡ QUALIFIES" : "❌ BLOCKED",
+         text_color = scalpPass ? color.aqua : color.red, text_size=size.small, bgcolor=hdrBg)
+    r += 1
+
+    // Path A
+    pAok = sigDir == 1 ? scalpPathA_L : sigDir == -1 ? scalpPathA_S : false
+    table.cell(infoTbl, 0, r, "  Path A: SMA5", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (pAok ? ck : xx) + str.tostring(close, "#.#") + " vs " + str.tostring(m5SMA5, "#.#"),
+         text_color = pAok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // Path B
+    pBok = sigDir == 1 ? scalpPathB_L : sigDir == -1 ? scalpPathB_S : false
+    table.cell(infoTbl, 0, r, "  Path B: SMA10+VW", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (pBok ? ck : xx) + "SMA10 " + (sigDir == 1 ? (close > m5SMA10 ? "✓" : "✗") : (close < m5SMA10 ? "✓" : "✗")) +
+         " | VWAP " + (vwapBull or vwapBear ? "✓" : "✗"),
+         text_color = pBok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // Path C
+    pCok = sigDir == 1 ? scalpPathC_L : sigDir == -1 ? scalpPathC_S : false
+    table.cell(infoTbl, 0, r, "  Path C: VWAP", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (pCok ? ck : xx) + (vwapBull ? "Bull" : vwapBear ? "Bear" : "Neutral") +
+         " | px " + str.tostring(close, "#.#") + " vs " + str.tostring(vwapVal, "#.#"),
+         text_color = pCok ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // Scalp RSI
+    sRsiOk = rsiScL or rsiScS
+    table.cell(infoTbl, 0, r, "  RSI (Scalp)", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (sRsiOk ? ck : xx) + str.tostring(m15RSI, "#.#") +
+         " (" + str.tostring(sigDir == 1 ? i_rsiScLongLo : i_rsiScShortLo) + "-" +
+         str.tostring(sigDir == 1 ? i_rsiScLongHi : i_rsiScShortHi) + ")",
+         text_color = sRsiOk ? color.lime : color.red, text_size=size.small)
+    r += 1
+
+    // ── SIZING ──
+    table.cell(infoTbl, 0, r, "SIZING", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    table.cell(infoTbl, 1, r, "", bgcolor=hdrBg)
+    r += 1
+
+    table.cell(infoTbl, 0, r, "  Full Stop", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, "$" + str.tostring(fullStopDist, "#.#") + "/oz (" + str.tostring(i_atrMult, "#.#") + "× ATR)",
+         text_color=color.white, text_size=size.small)
+    r += 1
+
+    table.cell(infoTbl, 0, r, "  Scalp Stop", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, "$" + str.tostring(scalpStopDist, "#.#") + "/oz (" + str.tostring(i_scalpAtrMult, "#.#") + "× 15m ATR, cap $" + str.tostring(i_scalpMaxStop, "#") + ")",
+         text_color=color.aqua, text_size=size.small)
+    r += 1
+
+    qFull  = sizeFullContracts()
+    qScalp = sizeScalpContracts()
+    table.cell(infoTbl, 0, r, "  Risk $", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, "$" + str.tostring(riskDollars, "#") + " (0.5% of $" + str.tostring(equity, "#,###") + ")",
+         text_color=color.white, text_size=size.small)
+    r += 1
+
+    table.cell(infoTbl, 0, r, "  Contracts", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, "Full: " + str.tostring(qFull) + " (max " + str.tostring(i_maxFull) + ") | Scalp: " +
+         str.tostring(qScalp) + " (max " + str.tostring(i_maxScalp) + ")",
+         text_color=color.white, text_size=size.small)
+    r += 1
+
+    // ── POSITIONS ──
+    table.cell(infoTbl, 0, r, "POSITIONS", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    table.cell(infoTbl, 1, r, str.tostring(dayTrades) + "/" + str.tostring(i_maxTrades) + " trades today",
+         text_color = dayTrades >= i_maxTrades ? color.red : color.lime, text_size=size.small, bgcolor=hdrBg)
+    r += 1
+
+    // Full position
+    table.cell(infoTbl, 0, r, "  FULL", text_color=color.gray, text_size=size.small)
+    fPosStr = fActive ? (fDir > 0 ? "LONG" : "SHORT") + " ×" + str.tostring(fQty) + " | " + fSrc +
+         (fTrailed ? " 🔒BE" : "") : "— flat —"
+    fPosCol = fActive ? (fDir > 0 ? color.lime : color.red) : color.gray
+    table.cell(infoTbl, 1, r, fPosStr, text_color=fPosCol, text_size=size.small)
+    r += 1
+
+    // Full TP/SL if active
+    table.cell(infoTbl, 0, r, "    TP / SL", text_color=color.gray, text_size=size.small)
+    fLvlStr = fActive ? str.tostring(fTpPx, "#.##") + " / " + str.tostring(fSlPx, "#.##") : "—"
+    table.cell(infoTbl, 1, r, fLvlStr, text_color = fActive ? color.white : color.gray, text_size=size.small)
+    r += 1
+
+    // Scalp position
+    table.cell(infoTbl, 0, r, "  SCALP", text_color=color.gray, text_size=size.small)
+    sPosStr = sActive ? (sDir > 0 ? "LONG" : "SHORT") + " ×" + str.tostring(sQty) + " | " + sSrc +
+         (sTrailed ? " 🔒BE" : "") : "— flat —"
+    sPosCol = sActive ? (sDir > 0 ? color.aqua : color.orange) : color.gray
+    table.cell(infoTbl, 1, r, sPosStr, text_color=sPosCol, text_size=size.small)
+    r += 1
+
+    // Scalp TP/SL if active
+    table.cell(infoTbl, 0, r, "    TP / SL", text_color=color.gray, text_size=size.small)
+    sLvlStr = sActive ? str.tostring(sTpPx, "#.##") + " / " + str.tostring(sSlPx, "#.##") : "—"
+    table.cell(infoTbl, 1, r, sLvlStr, text_color = sActive ? color.white : color.gray, text_size=size.small)
+    r += 1
+
+    // Net
+    table.cell(infoTbl, 0, r, "  NET", text_color=color.gray, text_size=size.small)
+    netStr = strategy.position_size > 0 ? "LONG ×" + str.tostring(math.abs(strategy.position_size)) :
+             strategy.position_size < 0 ? "SHORT ×" + str.tostring(math.abs(strategy.position_size)) : "FLAT"
+    table.cell(infoTbl, 1, r, netStr,
+         text_color = strategy.position_size > 0 ? color.lime :
+                      strategy.position_size < 0 ? color.red : color.gray,
+         text_size=size.small)
+    r += 1
+
+    // VWAP
+    table.cell(infoTbl, 0, r, "  VWAP", text_color=color.gray, text_size=size.small)
+    vwStat = vwapBull ? "🟢 Bull (" + str.tostring(close, "#.#") + " > " + str.tostring(vwapVal, "#.#") + ")" :
+             vwapBear ? "🔴 Bear (" + str.tostring(close, "#.#") + " < " + str.tostring(vwapVal, "#.#") + ")" :
+             "⚪ Neutral"
+    table.cell(infoTbl, 1, r, vwStat, text_color=color.white, text_size=size.small)
+    r += 1
+
+    // ── PERFORMANCE ──
+    table.cell(infoTbl, 0, r, "PERFORMANCE", text_color=color.white, text_size=size.small, bgcolor=hdrBg)
+    table.cell(infoTbl, 1, r, "", bgcolor=hdrBg)
+    r += 1
+
+    // Count wins/losses from closed trades
+    int totalClosed = strategy.closedtrades
+    int wins  = 0
+    int losses = 0
+    float dailyPnl = strategy.netprofit
+    for idx = 0 to math.max(totalClosed - 1, 0)
+        if totalClosed > 0
+            pnl = strategy.closedtrades.profit(idx)
+            if pnl > 0
+                wins  += 1
+            else
+                losses += 1
+    winRate = totalClosed > 0 ? wins / totalClosed * 100.0 : 0.0
+
+    pnlCol = dailyPnl >= 0 ? color.lime : color.red
+    table.cell(infoTbl, 0, r, "  Net P&L", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, (dailyPnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(dailyPnl), "#,###.##"),
+         text_color=pnlCol, text_size=size.small)
+    r += 1
+
+    table.cell(infoTbl, 0, r, "  W / L", text_color=color.gray, text_size=size.small)
+    table.cell(infoTbl, 1, r, str.tostring(wins) + "W / " + str.tostring(losses) + "L (" +
+         str.tostring(winRate, "#.#") + "% win)",
+         text_color=winRate >= 50 ? color.lime : color.orange, text_size=size.small)
+
+// ─────────────────────────────────────────────────────────────────
+//  ALERT CONDITIONS (for TradingView alert dialog)
+// ─────────────────────────────────────────────────────────────────
+alertcondition(goFullL,  "⬆ FULL Long",   "FULL LONG entry on {{ticker}}")
+alertcondition(goFullS,  "⬇ FULL Short",  "FULL SHORT entry on {{ticker}}")
+alertcondition(goScalpL, "⬆ SCALP Long",  "SCALP LONG entry on {{ticker}}")
+alertcondition(goScalpS, "⬇ SCALP Short", "SCALP SHORT entry on {{ticker}}")
+alertcondition(goFullL or goFullS or goScalpL or goScalpS, "⚡ Any Entry", "New entry on {{ticker}}")
+// ══════════════════════════════════════════════════════════════════
